@@ -34,16 +34,59 @@ clip-image-server  ──── reverse tunnel ───→  tunnel port (one pe
 
 Nothing leaves your machine until you actually press Ctrl+V on the server.
 
+If the server is a Mac there is no command to fake, so a small pty wrapper takes the
+shim's place — see [A Mac as the server](#a-mac-as-the-server).
+
 ## Files
 
 | File | Where it goes |
 |------|---------------|
 | [`clip-image-server`](clip-image-server) | your machine, `~/.local/bin/` |
 | [`clip_et.zsh`](clip_et.zsh) | your machine, sourced from `~/.zshrc` — `clip_et` connects, `clip_reap` cleans up |
-| [`xclip`](xclip) | the server, `/usr/local/bin/`, mode 700 |
+| [`xclip`](xclip) | a Linux server, `/usr/local/bin/`, mode 700 |
+| [`clip-paste-pty`](clip-paste-pty) | a macOS server, any directory, with `claude` wrapped in it |
 | [`index.html`](index.html) | the guide published above |
 
-Both scripts need a shared token pasted in before use — the guide covers it.
+The scripts share a token — the guide covers it. `xclip` carries it pasted in;
+`clip-paste-pty` reads it from `~/.config/clip-image/token`.
+
+## A Mac as the server
+
+On macOS, Claude Code reads the pasteboard in-process. It runs no command you could
+replace, and an account you reach over SSH or ET has no pasteboard to fill anyway: the
+pasteboard belongs to a GUI login. So `clip-paste-pty` sits between the terminal and
+`claude` instead. It relays every byte unchanged. When Ctrl+V goes by while Claude Code
+has bracketed paste on, it fetches the PNG through the session's tunnel, saves it under
+`$TMPDIR/clip-paste/`, and sends Claude Code the file path as a bracketed paste. Claude
+Code turns a pasted image path into an attachment, so you get `[Image #1]` exactly as
+with a local paste. No tunnel, no image or any error, and the keystroke goes through
+untouched, so the worst case is Claude Code's own "no image" message.
+
+On the Mac:
+
+```sh
+install -m 755 clip-paste-pty ~/opt/bin/clip-paste-pty     # any directory works
+mkdir -p ~/.config/clip-image
+printf '%s\n' '<the token>' > ~/.config/clip-image/token && chmod 600 ~/.config/clip-image/token
+```
+
+```zsh
+# ~/.zshrc: every interactive `claude` goes through the wrapper. It execs claude
+# untouched when not on a terminal, when nested, or with CLIP_PASTE_OFF=1.
+claude() { "$HOME/opt/bin/clip-paste-pty" claude "$@" }
+```
+
+A function only covers what you type. Scripts that start `claude` themselves (a resume
+helper, say) need `exec ~/opt/bin/clip-paste-pty claude ...` in place of
+`exec claude ...`. It uses `/usr/bin/python3`, which comes with the Xcode command-line
+tools. Requests and failures are logged to `~/Library/Logs/clip-paste-pty.log`; "no
+tunnel" there means the client never opened one.
+
+Routing between machines works like the shim's: a port belongs to a session when the
+process holding it serves that session's client address. A Mac reached through reverse
+tunnels sees every connection from `127.0.0.1`, so there ownership can't tell clients
+apart and any live tunnel wins. That's fine for one person's machines and wrong for a
+shared box.
 
 ## One port per session — claimed by binding, never by asking
 
@@ -97,12 +140,18 @@ Lessons from one host carrying many concurrent ET sessions from several machines
 - **`et -x` kills every session you have there, not just stale ones.** It prefixes the
   login with `pkill etterminal -u <user>`, so it takes your live sessions in other tabs
   along with the leftovers. Use it only when you know this is your only session.
-- **ET roams; the tunnel does not.** ET survives a closed lid and a changed IP address.
-  The `ssh -R` beside it is a plain TCP connection, so a network change kills it, and
-  `clip_et` does not bring it back. The session looks fine but paste stops working:
-  `xclip -t TARGETS -o` prints nothing. Open a fresh session to get the tunnel back. A
-  machine left connected overnight can show every `et` client still attached and no
-  tunnel at all.
+- **ET roams; a plain tunnel does not.** ET survives a closed lid and a changed IP
+  address. The `ssh -R` beside it is a plain TCP connection, so a network change kills
+  it. The session looks fine but paste stops working: `xclip -t TARGETS -o` prints
+  nothing. `clip_et` therefore checks its ssh master every 15 s and rebuilds it, and
+  re-claims a port, when it is gone. With `ServerAliveInterval=15` and
+  `ServerAliveCountMax=3`, paste comes back about a minute after you wake the laptop or
+  change networks.
+- **A plain `et host` has no tunnel at all.** Only `clip_et` opens one, and it is easy to
+  type `et` out of habit. List the host in `CLIP_ET_HOSTS` and the `et` function in
+  `clip_et.zsh` routes it through `clip_et` (the host must be the last argument). Shells
+  that were already open when you edited `~/.zshrc` still run the old `et`: open a new
+  tab or `source ~/.zshrc` first.
 - **Don't start several clients in the same second without `--logdir`.** `et` 6.2.x
   names its client log after the current second and creates it exclusively. So when a
   script opens several sessions at once, all but one abort with
@@ -116,6 +165,12 @@ Lessons from one host carrying many concurrent ET sessions from several machines
   `clip_et dest --jumphost user@jump.example.com -p 2023 --terminal-path 'PATH=/opt/homebrew/bin:$PATH etterminal'`.
   `--terminal-path` applies to *both* hops, so a `PATH=` prefix works on a Linux
   jumphost and a Homebrew destination alike, and an absolute path would break one of them.
+- **A jumphost's etserver holds your sessions.** In jumphost mode the session keys live in
+  the jump box's etserver memory, so rebooting the jump box ends every session through it.
+  To make it a plain pipe instead, give ET's TCP its own `ssh -L` from your machine to the
+  destination's etserver, and reach the destination's sshd with `ProxyCommand ssh -W %h:%p
+  jump` in `~/.ssh/config`. ET treats `ProxyJump` as jumphost mode; `ProxyCommand` it
+  leaves to ssh.
 - **The crash reason is not in the journal.** systemd only records `status=6/ABRT`. The
   `abort()` message is in `etserver-<start time>_<pid>.log` under etserver's
   `logdirectory` (default `/tmp`). That name carries the process's *start* time, so a
@@ -123,13 +178,17 @@ Lessons from one host carrying many concurrent ET sessions from several machines
   `grep -l 'listen twice' /tmp/etserver-*.log`.
 - **Testing `et` needs a real pty.** Without a console fd it aborts at
   `TerminalClient.cpp:244`, so a tty-less harness fails for reasons unrelated to whatever
-  you are testing. Drive it with `expect`.
+  you are testing. Drive it with `expect`. When you script Claude Code itself, match
+  single words: its UI draws the spaces between words as cursor movements, so a pattern
+  like `Enter to confirm` never matches.
 
 ## Keeping it healthy
 
-- **End a session with `exit`, not by closing the window.** `clip_et` can only clean up
-  its tunnel after `et` returns. If you close the window, quit the terminal app or kill
-  the shell, the `ssh -fN` master is left running. It belongs to init and holds its
+- **Closing the window no longer leaks a port.** The `ssh -fN` master belongs to init, so
+  only `clip_et` can close it. It closes it when `et` returns, and its tunnel loop closes it
+  within about 15 s of the shell that ran `clip_et` going away (a closed window or a quit
+  terminal app). A master can still be orphaned when the loop dies along with everything
+  else, for example after a `kill -9` of the whole process group. That master holds its
   remote port for as long as the server stays up.
 - **`clip_reap` finds those orphans; `clip_reap -f` closes them.** It only reports unless
   you pass `-f`. Its only signal is the shell PID embedded in the control path. A live PID
@@ -180,6 +239,12 @@ both Eternal Terminal and OpenSSH. A PNG round-tripped byte-identical across bot
 three concurrent sessions each pulled the same image. In daily use since with `et` 6.2.x
 clients against `etserver` 7.0.0, with several sessions open at once.
 
+The macOS server path was tested with Claude Code 2.1.335 on macOS 26.6, reached over ET
+through reverse tunnels on a relay host. Ctrl+V in a real `claude` session produced
+`[Image #1]`. The rebuilt tunnel was tested by killing the ssh master: a new one held the
+same port 10 s later. The closed-window case was tested by killing the shell: the master
+was closed 14 s later.
+
 The client-side clipboard reader has branches for macOS, Linux and Windows. Only the
 macOS branch has been run; the other two follow the same shape but are untested.
 
@@ -188,6 +253,10 @@ macOS branch has been run; the other two follow the same shape but are untested.
 While the tunnel is up, anyone with shell access on that server can pull whatever image
 is on your clipboard. Fine for a machine you own, bad for a shared one. The token limits
 casual access, not someone who can read the shim.
+
+On a macOS server, `clip-paste-pty` sees every keystroke you send to `claude`, as any pty
+relay does. It acts only on Ctrl+V and logs only paste attempts, never input. Read it
+before you wrap anything in it.
 
 **Between machines**, the shim will not guess. With several people tunnelled to one host,
 "use the first port that answers" hands your session someone else's clipboard — a silent

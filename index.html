@@ -403,8 +403,9 @@ xclip -selection clipboard -t image/png -o &gt; /tmp/&lt;tempfile&gt;</code></pr
       <div class="ledger-card">
         <span class="where remote">The server</span>
         <ul>
-          <li>Linux, with Claude Code installed</li>
-          <li><code>curl</code> or <code>wget</code></li>
+          <li>Linux or macOS, with Claude Code installed</li>
+          <li><code>curl</code> or <code>wget</code> on Linux; <code>/usr/bin/python3</code> on macOS
+            (<a href="#macos-server">a Mac as the server</a>)</li>
           <li>Write access to a directory in <code>PATH</code></li>
           <li>Loopback ports <code>8377–8420</code>, one per open session</li>
         </ul>
@@ -994,8 +995,11 @@ et user@host</code></pre>
   <section id="clip-et">
     <h2>Optional: one command instead of three</h2>
     <p class="prose"><code>clip_et</code> starts the bridge only when it's needed and stops it when the
-      connection ends, unless another session is still using it. Extra arguments go straight to
-      <code>et</code>. <code>clip_reap</code> lists tunnels left behind by sessions that never got
+      connection ends, unless another session is still using it. While the session lives it keeps
+      the tunnel up: if the network kills it, a new one is claimed within about a minute, and when
+      the shell goes away the tunnel goes with it. Extra arguments go straight to
+      <code>et</code>. Hosts listed in <code>CLIP_ET_HOSTS</code> get the same treatment from a
+      plain <code>et host</code>. <code>clip_reap</code> lists tunnels left behind by sessions that never got
       to clean up, and closes them only when you add <code>-f</code>. Save the file as
       <a href="https://github.com/Neymik/claude-code-remote-clipboard/blob/main/clip_et.zsh"><code>clip_et.zsh</code></a>
       and add <code>source /path/to/clip_et.zsh</code> to <code>~/.zshrc</code>.</p>
@@ -1005,16 +1009,20 @@ et user@host</code></pre>
 #
 #   clip_et &lt;host&gt; [et args...]   connect with the clipboard tunnelled alongside
 #   clip_reap [-f]                report (and with -f, close) orphaned tunnels
+#   et [et args...] &lt;host&gt;        clip_et, for hosts listed in CLIP_ET_HOSTS
 #
 # Serves the local clipboard on 127.0.0.1:$CLIP_IMAGE_PORT and reverse-tunnels it,
-# so Ctrl+V pastes screenshots on the remote. Lives only as long as the connection.
+# so Ctrl+V pastes screenshots on the remote. The tunnel lives as long as the
+# session: rebuilt when the network drops it, closed when the session ends.
 
 # Report tunnel masters whose session is gone -- and, only with -f, close them.
 #
-# `ssh -fN` detaches to init, so nothing reaps it: clip_et's own teardown runs
-# only when `et` returns. Close the terminal window, quit the terminal app or
-# kill the shell, and that master keeps its remote port for the life of the
-# host. The range is finite, so leaks do eventually block connecting.
+# `ssh -fN` detaches to init, so nothing but clip_et reaps it. Its teardown runs
+# when `et` returns, and its tunnel loop closes the master within ~15 s of the
+# shell that ran clip_et going away (closed window, quit terminal app). What can
+# still be left behind is a master whose loop died too -- kill -9 of the whole
+# process group, a crash -- and that one keeps its remote port for the life of
+# the host. The range is finite, so leaks do eventually block connecting.
 #
 # Deliberately NOT called automatically, and it never acts without -f:
 #   * an earlier auto-running version also reaped on "control socket missing",
@@ -1121,39 +1129,63 @@ clip_et() {
     # contended the tunnel setup turns out to be. The tunnel attaches a moment
     # into the session; a paste in the first seconds may need one retry, and the
     # shim already refuses rather than guesses when no tunnel is attributable.
+    #
+    # The claim also KEEPS the tunnel for the life of the session. ET roams across
+    # sleep and network changes; a plain ssh master does not: it dies (ServerAlive,
+    # ~45 s) and paste would stay dead until a fresh connect. So the loop re-opens
+    # the master and re-claims a port whenever it is gone. $$ is the shell running
+    # clip_et (zsh keeps it in subshells); once that is gone the session is over,
+    # so the loop closes the master and ends -- it is disowned, and would otherwise
+    # hold a remote port forever after a closed window.
     ctl="${TMPDIR:-/tmp}/clip-et-$$-${RANDOM}.ctl"
     local claimer=
     {
-        if $SSH -o ControlMaster=yes -o ControlPath="$ctl" \
-                -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-                -o ConnectTimeout=10 -o BatchMode=yes \
-                -fN "$host" 2&gt;/dev/null &amp;&amp; [[ -S $ctl ]]
-        then
-            _clip_lap "master up"
-            local p
-            for p in {${port_min}..${port_max}}; do
-                if $SSH -O forward -R "${p}:127.0.0.1:${local_port}" \
-                        -o ControlPath="$ctl" "$host" 2&gt;/dev/null
+        local p first=1
+        while kill -0 $$ 2&gt;/dev/null; do
+            if ! { [[ -S $ctl ]] &amp;&amp; $SSH -O check -o ControlPath="$ctl" "$host" 2&gt;/dev/null; }
+            then
+                rm -f "$ctl"
+                remote_port=
+                if $SSH -o ControlMaster=yes -o ControlPath="$ctl" \
+                        -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+                        -o ConnectTimeout=10 -o BatchMode=yes \
+                        -fN "$host" 2&gt;/dev/null &amp;&amp; [[ -S $ctl ]]
                 then
-                    remote_port=$p
-                    break
+                    (( first )) &amp;&amp; _clip_lap "master up"
+                    for p in {${port_min}..${port_max}}; do
+                        if $SSH -O forward -R "${p}:127.0.0.1:${local_port}" \
+                                -o ControlPath="$ctl" "$host" 2&gt;/dev/null
+                        then
+                            remote_port=$p
+                            break
+                        fi
+                    done
+                    (( first )) &amp;&amp; _clip_lap "port ${remote_port:-none} claimed"
+                    # An idle master with no forward is just a leak, and a full
+                    # range will not free up in seconds: back off.
+                    if [[ -z $remote_port ]]; then
+                        $SSH -O exit -o ControlPath="$ctl" "$host" 2&gt;/dev/null
+                        sleep 300
+                    fi
                 fi
-            done
-            _clip_lap "port ${remote_port:-none} claimed"
-            # An idle master with no forward is just a leak
-            [[ -n $remote_port ]] || $SSH -O exit -o ControlPath="$ctl" "$host" 2&gt;/dev/null
-        fi
+                first=0
+            fi
+            sleep 15
+        done
+        [[ -S $ctl ]] &amp;&amp; $SSH -O exit -o ControlPath="$ctl" "$host" 2&gt;/dev/null
+        rm -f "$ctl"
     } &amp;!
     claimer=$!   # &amp;! disowns, so zsh never prints a job-control line over the session
 
     # Deliberately no -r: etserver never listen()s on our behalf, so the abort
-    # above is unreachable rather than merely less likely.
+    # above is unreachable rather than merely less likely. `command`: et() below
+    # routes listed hosts back into clip_et.
     _clip_lap "handing off to et"
-    et "$@" "$host"
+    command et "$@" "$host"
     local rc=$?
 
-    # Stop a claim still in flight, so a slow or wedged one cannot outlive the
-    # session it was for. Killing the subshell does not reap an ssh -fN that has
+    # Stop the claim loop, so a slow or wedged one cannot outlive the session it
+    # was for. Killing the subshell does not reap an ssh -fN that has
     # already detached, so give its socket a moment to appear — otherwise a master
     # born just after teardown holds its port for good, and leaked ports are what
     # made this slow in the first place. This runs after et has exited, so the
@@ -1193,11 +1225,460 @@ clip_et() {
     return $rc
 }
 
+# A plain `et &lt;host&gt;` for a host listed here goes through clip_et too, so the
+# tunnel does not depend on remembering to type clip_et. The host must be the
+# last argument; everything before it passes through to et. Set the list before
+# or after sourcing this file:
+#   CLIP_ET_HOSTS=(user@host office-mac)
+typeset -ga CLIP_ET_HOSTS
+et() {
+    if (( $# )) &amp;&amp; (( ${CLIP_ET_HOSTS[(Ie)${@[-1]}]} )); then
+        clip_et "${@[-1]}" "${@[1,-2]}"
+    else
+        command et "$@"
+    fi
+}
+
 alias myserver="clip_et user@host"
 </code></pre>
     </div>
     <p class="prose">Deliberately not a launch agent or systemd unit: the bridge exists only alongside a
       connection, so nothing is listening on your machine while you're not connected.</p>
+  </section>
+
+  <section id="macos-server">
+    <h2>A Mac as the server</h2>
+    <p class="prose">On macOS, Claude Code reads the pasteboard in-process. It runs no command you could
+      replace, and an account you reach over SSH or ET has no pasteboard to fill anyway: the pasteboard
+      belongs to a GUI login. So the xclip shim has nothing to stand in for. Instead,
+      <code>clip-paste-pty</code> sits between the terminal and <code>claude</code> and relays every byte
+      unchanged. When Ctrl+V goes by while Claude Code has bracketed paste on, it fetches the PNG through
+      the session's tunnel, saves it under <code>$TMPDIR/clip-paste/</code>, and sends Claude Code the
+      file path as a bracketed paste. Claude Code turns a pasted image path into an attachment, so you get
+      <code>[Image #1]</code> exactly as with a local paste. No tunnel, no image or any error, and the
+      keystroke goes through untouched, so the worst case is Claude Code's own "no image" message.</p>
+    <p class="prose">The client side doesn't change: <code>clip-image-server</code> and
+      <code>clip_et</code>, same as for a Linux server.</p>
+    <div class="code">
+      <span class="code-label">on the Mac</span>
+      <pre><code>install -m 755 clip-paste-pty ~/opt/bin/clip-paste-pty     # any directory works
+mkdir -p ~/.config/clip-image
+printf '%s\n' '&lt;the token&gt;' &gt; ~/.config/clip-image/token &amp;&amp; chmod 600 ~/.config/clip-image/token
+
+# ~/.zshrc: every interactive `claude` goes through the wrapper. It execs claude
+# untouched when not on a terminal, when nested, or with CLIP_PASTE_OFF=1.
+claude() { "$HOME/opt/bin/clip-paste-pty" claude "$@" }</code></pre>
+    </div>
+    <p class="prose">A function only covers what you type. Scripts that start <code>claude</code>
+      themselves (a resume helper, say) need <code>exec ~/opt/bin/clip-paste-pty claude ...</code> in
+      place of <code>exec claude ...</code>. Paste attempts and failures go to
+      <code>~/Library/Logs/clip-paste-pty.log</code>. "no tunnel" there means the client never opened
+      one, usually because the session was started with a plain <code>et</code>.</p>
+    <p class="prose">A port is matched to a session the same way as by the shim: by the client address
+      of the process holding it. A Mac reached through reverse tunnels sees every connection from
+      <code>127.0.0.1</code>, so there ownership can't tell clients apart and any live tunnel wins.
+      That's fine for one person's machines and wrong for a shared box.</p>
+    <div class="code">
+      <span class="code-label">clip-paste-pty</span>
+      <pre><code>#!/usr/bin/python3
+"""Ctrl+V image paste for Claude Code on a macOS host reached over SSH / ET.
+
+On a Linux host a fake `xclip` is enough, because Claude Code shells out to it.
+On macOS it reads NSPasteboard in-process and never runs a command, and an
+SSH-only account has no pasteboard server at all -- so there is nothing to shim
+and nothing to fill. This sits between the terminal and claude instead. Every
+byte is relayed untouched; when Ctrl+V goes by, it pulls the PNG from the
+connecting Mac's clip-image-server through that session's reverse tunnel, saves
+it, and hands claude the file path as a bracketed paste, which claude turns
+into an image attachment. No image, no tunnel, any error: the keystroke is
+passed through unchanged, so the worst case is claude's own "no image" message.
+
+Nothing leaves the Mac until Ctrl+V is actually pressed.
+
+usage: clip-paste-pty &lt;command&gt; [args...]
+"""
+
+import errno
+import fcntl
+import hashlib
+import http.client
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+
+# Must match the range clip_et claims from on the client.
+PORT_MIN, PORT_MAX = 8377, 8420
+TOKEN_PATH = os.path.expanduser("~/.config/clip-image/token")
+LOG_PATH = os.path.expanduser("~/Library/Logs/clip-paste-pty.log")
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+# Ctrl+V as a terminal may encode it, plus the bracketed-paste markers so that
+# a ^V byte inside pasted text is never mistaken for the key.
+KEYS = re.compile(
+    rb"(?P&lt;ps&gt;\x1b\[200~)|(?P&lt;pe&gt;\x1b\[201~)"
+    rb"|(?P&lt;raw&gt;\x16)"
+    rb"|\x1b\[27;(?P&lt;mok&gt;\d+);118~"                       # modifyOtherKeys
+    rb"|\x1b\[(?P&lt;key&gt;\d+)(?::(?P&lt;shift&gt;\d*))?(?::(?P&lt;base&gt;\d*))?"
+    rb";(?P&lt;mods&gt;\d+)(?::(?P&lt;ev&gt;\d+))?(?:;[\d:]*)?u"      # kitty keyboard
+)
+
+
+def log(msg):
+    try:
+        with open(LOG_PATH, "a") as fh:
+            fh.write("%s [%d] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
+                                       os.getpid(), msg))
+    except OSError:
+        pass
+
+
+def is_ctrl_v(m):
+    if m.group("raw"):
+        return True
+    if m.group("mok"):
+        return int(m.group("mok")) == 5
+    if m.group("key"):
+        # base-layout key covers a non-Latin layout, where the key itself
+        # reports as another letter
+        if b"118" not in (m.group("key"), m.group("base")):
+            return False
+        if (int(m.group("mods")) - 1) &amp; 0x3f != 4:        # Ctrl alone; ignore locks
+            return False
+        return m.group("ev") in (None, b"1")              # press, not repeat/release
+    return False
+
+
+def lsof(*args):
+    try:
+        r = subprocess.run(("/usr/sbin/lsof", "-nP") + args, capture_output=True,
+                           timeout=5)
+    except Exception:
+        return ""
+    return r.stdout.decode("ascii", "replace")
+
+
+def listeners():
+    """{port: pid} for loopback listeners in the tunnel range."""
+    found, pid = {}, None
+    for line in lsof("-iTCP", "-sTCP:LISTEN", "-Fpn").splitlines():
+        if line[:1] == "p":
+            pid = int(line[1:])
+        elif line[:1] == "n":
+            host, _, port = line[1:].rpartition(":")
+            if (port.isdigit() and PORT_MIN &lt;= int(port) &lt;= PORT_MAX
+                    and host in ("127.0.0.1", "[::1]")):
+                found.setdefault(int(port), pid)
+    return found
+
+
+def peers(pid):
+    """Remote addresses of the TCP connections a process holds."""
+    addrs = set()
+    for line in lsof("-a", "-p", str(pid), "-iTCP", "-sTCP:ESTABLISHED",
+                     "-Fn").splitlines():
+        if line[:1] == "n" and "-&gt;" in line:
+            addrs.add(line.split("-&gt;", 1)[1].rpartition(":")[0].strip("[]"))
+    return addrs
+
+
+def http_get(port, route, token, timeout):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", route, headers={"X-Clip-Token": token})
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def is_bridge(port, token):
+    try:
+        status, body = http_get(port, "/id", token, 3)
+    except (OSError, http.client.HTTPException):
+        return False
+    return status == 200 and body.startswith(b"clip-image-server")
+
+
+def resolve_port(token):
+    """The tunnel that leads back to the machine this session came from.
+
+    Several machines can be tunnelled to one host, and taking the first port
+    that answers would paste someone else's clipboard. So a port is attributed
+    by who holds it: the listener's sshd serves exactly one client address, and
+    that address has to be ours. When that cannot be shown, the paste goes
+    ahead only if a single clipboard is reachable at all; otherwise it is
+    refused rather than guessed.
+    """
+    mine = (os.environ.get("SSH_CONNECTION") or "").split(" ")[0]
+    owners = {}
+    for port, pid in sorted(listeners().items()):
+        owners[port] = peers(pid) if pid else set()
+    if mine:
+        for port, who in owners.items():
+            if who == {mine} and is_bridge(port, token):
+                return port
+    live = [p for p in owners if is_bridge(p, token)]
+    if not live:
+        return None
+    holders = set(frozenset(owners[p]) for p in live)
+    if len(live) == 1 or (len(holders) == 1 and len(next(iter(holders))) == 1):
+        return live[0]
+    log("refused: %d tunnels reachable, none attributable to %r" % (len(live), mine))
+    return None
+
+
+def save_png(png):
+    d = os.path.join(tempfile.gettempdir(), "clip-paste")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    path = os.path.join(d, "clip-%s.png" % hashlib.sha1(png).hexdigest()[:12])
+    if not os.path.exists(path):
+        tmp = "%s.%d" % (path, os.getpid())
+        with open(tmp, "wb") as fh:
+            fh.write(png)
+        os.rename(tmp, path)
+    return path
+
+
+def grab():
+    """Fetch the client's clipboard image; return its local path or None."""
+    t0 = time.time()
+    try:
+        with open(TOKEN_PATH) as fh:
+            token = fh.read().strip()
+    except OSError:
+        log("no token at %s" % TOKEN_PATH)
+        return None
+    port = resolve_port(token)
+    if not port:
+        log("no tunnel")
+        return None
+    try:
+        status, body = http_get(port, "/png", token, 20)
+    except (OSError, http.client.HTTPException) as e:
+        log("port %d: %s" % (port, e))
+        return None
+    if status != 200 or not body.startswith(PNG_MAGIC):
+        log("port %d: no image (%d)" % (port, status))
+        return None
+    path = save_png(body)
+    log("port %d: %d bytes -&gt; %s (%.2fs)" % (port, len(body), path, time.time() - t0))
+    return path
+
+
+def copy_winsize(src, dst):
+    try:
+        fcntl.ioctl(dst, termios.TIOCSWINSZ,
+                    fcntl.ioctl(src, termios.TIOCGWINSZ, b"\0" * 8))
+    except OSError:
+        pass
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+class Relay:
+    def __init__(self, argv):
+        self.argv = argv
+        self.in_paste = False
+        self.bracketed = False
+        self.tail = b""
+
+    def watch_output(self, data):
+        # Inject only while the child has bracketed paste on; otherwise the
+        # markers would land on screen as text.
+        buf = self.tail + data
+        on, off = buf.rfind(b"\x1b[?2004h"), buf.rfind(b"\x1b[?2004l")
+        if on != off:
+            self.bracketed = on &gt; off
+        self.tail = buf[-7:]
+
+    def filter_input(self, data):
+        out, pos = bytearray(), 0
+        for m in KEYS.finditer(data):
+            if m.group("ps"):
+                self.in_paste = True
+            elif m.group("pe"):
+                self.in_paste = False
+            elif self.bracketed and not self.in_paste and is_ctrl_v(m):
+                path = grab()
+                if path:
+                    out += data[pos:m.start()]
+                    out += b"\x1b[200~" + path.encode() + b"\x1b[201~"
+                    pos = m.end()
+        out += data[pos:]
+        return bytes(out)
+
+    def run(self):
+        master, slave = os.openpty()
+        saved = termios.tcgetattr(0)
+        termios.tcsetattr(slave, termios.TCSANOW, saved)
+        copy_winsize(0, master)
+
+        # Signals become bytes on a pipe so select() wakes for them. Installed
+        # before the fork, or a child that dies at once is never noticed.
+        wake_r, wake_w = os.pipe()
+        for fd in (wake_r, wake_w, master):
+            fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+        signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+        forwarded = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGQUIT)
+        for sig in forwarded + (signal.SIGWINCH, signal.SIGCHLD, signal.SIGCONT):
+            signal.signal(sig, lambda *a: None)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                signal.set_wakeup_fd(-1)
+                os.setsid()
+                fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+                for fd in (0, 1, 2):
+                    os.dup2(slave, fd)
+                os.closerange(3, 256)
+                for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+                    signal.signal(sig, signal.SIG_DFL)
+                os.environ["CLIP_PASTE_PTY"] = "1"
+                os.execvp(self.argv[0], self.argv)
+            except Exception as e:
+                os.write(2, ("clip-paste-pty: %s: %s\n" % (self.argv[0], e)).encode())
+            os._exit(127)
+        os.close(slave)
+
+        status = None
+        to_child = bytearray()
+        stdin_open = master_open = True
+
+        def hangup():
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except OSError:
+                pass
+
+        try:
+            tty.setraw(0)
+            while status is None:
+                rl = [wake_r]
+                if master_open:
+                    rl.append(master)
+                if stdin_open and len(to_child) &lt; (1 &lt;&lt; 20):
+                    rl.append(0)
+                r, w, _ = select.select(rl, [master] if to_child else [], [])
+
+                if wake_r in r:
+                    try:
+                        sigs = set(os.read(wake_r, 256))
+                    except BlockingIOError:
+                        sigs = set()
+                    for sig in forwarded:
+                        if sig in sigs:
+                            try:
+                                os.kill(pid, sig)
+                            except OSError:
+                                pass
+                    if signal.SIGWINCH in sigs or signal.SIGCONT in sigs:
+                        copy_winsize(0, master)
+                    if signal.SIGCHLD in sigs:
+                        done, st = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
+                        if done and os.WIFSTOPPED(st):
+                            # The child suspended itself (Ctrl+Z). It is in its
+                            # own session, so the shell cannot see that: stop
+                            # too, and wake it again when we are resumed.
+                            termios.tcsetattr(0, termios.TCSADRAIN, saved)
+                            os.kill(os.getpid(), signal.SIGSTOP)
+                            saved = termios.tcgetattr(0)
+                            tty.setraw(0)
+                            copy_winsize(0, master)
+                            os.killpg(pid, signal.SIGCONT)
+                        elif done:
+                            status = st
+
+                if master in w and to_child:
+                    try:
+                        del to_child[:os.write(master, to_child[:65536])]
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        to_child.clear()
+
+                if master in r:
+                    try:
+                        data = os.read(master, 65536)
+                    except BlockingIOError:
+                        data = None
+                    except OSError:
+                        data = b""
+                    if data:
+                        self.watch_output(data)
+                        try:
+                            write_all(1, data)
+                        except OSError:
+                            hangup()        # our terminal is gone
+                    elif data is not None:
+                        # Every slave fd is closed. SIGCHLD has normally told
+                        # us already; do not spin on the EOF if it has not.
+                        master_open = False
+                        done, st = os.waitpid(pid, os.WNOHANG)
+                        if done:
+                            status = st
+
+                if 0 in r:
+                    try:
+                        data = os.read(0, 65536)
+                    except OSError:
+                        data = b""
+                    if data:
+                        to_child += self.filter_input(data)
+                    else:
+                        # Our terminal is gone; pass the hangup on.
+                        stdin_open = False
+                        hangup()
+
+            # The child has exited. Flush what it left in the pty, without
+            # waiting on grandchildren that may still hold the slave open.
+            while master_open and select.select([master], [], [], 0.05)[0]:
+                try:
+                    data = os.read(master, 65536)
+                    if not data:
+                        break
+                    write_all(1, data)
+                except OSError:
+                    break
+        finally:
+            signal.set_wakeup_fd(-1)
+            try:
+                termios.tcsetattr(0, termios.TCSADRAIN, saved)
+            except termios.error:
+                pass
+
+        if os.WIFSIGNALED(status):
+            return 128 + os.WTERMSIG(status)
+        return os.WEXITSTATUS(status)
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        sys.stderr.write(__doc__)
+        return 2
+    # Anything that is not an interactive terminal session runs untouched.
+    if (not (os.isatty(0) and os.isatty(1))
+            or os.environ.get("CLIP_PASTE_PTY") or os.environ.get("CLIP_PASTE_OFF")):
+        os.execvp(argv[0], argv)
+    return Relay(argv).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+</code></pre>
+    </div>
   </section>
 
   <section>
@@ -1216,12 +1697,21 @@ alias myserver="clip_et user@host"
       </div>
 
       <div class="ledger-card">
-        <h3>ET roams; the tunnel doesn't</h3>
+        <h3>ET roams; a plain tunnel doesn't</h3>
         <p>ET survives a closed lid and a changed IP address. The <code>ssh -R</code> next to it is a
-          plain TCP connection, so a network change kills it, and nothing rebuilds it. The session looks
-          healthy but paste stops working. Open a fresh session to get a fresh tunnel. A machine left
-          connected overnight can show every <code>et</code> client still attached and no tunnel
-          left at all.</p>
+          plain TCP connection, so a network change kills it. The session looks healthy, but paste
+          stops working. So <code>clip_et</code> checks its ssh master every 15 s and, if it is gone,
+          rebuilds it and claims a port again. With <code>ServerAliveInterval=15</code> ×3, paste is
+          back about a minute after you wake the laptop or change networks.</p>
+      </div>
+
+      <div class="ledger-card">
+        <h3>A plain <code>et host</code> has no tunnel</h3>
+        <p>Only <code>clip_et</code> opens one, and it is easy to type <code>et</code> out of habit.
+          List the host in <code>CLIP_ET_HOSTS</code> and the <code>et</code> function in
+          <code>clip_et.zsh</code> routes it through <code>clip_et</code> (the host has to be the last
+          argument). Shells opened before you edited <code>~/.zshrc</code> still run the old
+          <code>et</code>: open a new tab or <code>source ~/.zshrc</code> first.</p>
       </div>
 
       <div class="ledger-card">
@@ -1246,6 +1736,11 @@ alias myserver="clip_et user@host"
           <pre><code>clip_et dest --jumphost user@jump.example.com -p 2023 \
   --terminal-path 'PATH=/opt/homebrew/bin:$PATH etterminal'</code></pre>
         </div>
+        <p>In jumphost mode, the session keys live in the jump box's etserver, so rebooting the jump
+          box ends every session through it. To turn the jump box into a plain pipe, give ET's TCP its
+          own <code>ssh -L</code> to the destination's etserver, and reach the destination's sshd with
+          <code>ProxyCommand ssh -W %h:%p jump</code>. ET treats <code>ProxyJump</code> as jumphost
+          mode and leaves <code>ProxyCommand</code> to ssh.</p>
       </div>
 
       <div class="ledger-card">
@@ -1260,11 +1755,13 @@ alias myserver="clip_et user@host"
       </div>
 
       <div class="ledger-card">
-        <h3>End with <code>exit</code>; reap the rest</h3>
-        <p><code>clip_et</code> can only clean up its tunnel after <code>et</code> returns. If you close
-          the window or quit the terminal app instead, the <code>ssh -fN</code> master stays behind. It
-          belongs to init and keeps its remote port for as long as the server stays up. Enough of those
-          and new sessions get no port at all. <code>clip_reap</code> lists them, and
+        <h3>Orphaned tunnels, and reaping them</h3>
+        <p>The <code>ssh -fN</code> master belongs to init, so only <code>clip_et</code> closes it. It
+          does that when <code>et</code> returns, and its tunnel loop does it within about 15 s of the
+          shell going away, for example when you close the window. A master can still be left behind if
+          the loop dies with everything else, after a <code>kill -9</code> of the whole process group.
+          Such a master keeps its remote port for as long as the server stays up, and enough of them
+          leave new sessions without a port. <code>clip_reap</code> lists them, and
           <code>clip_reap -f</code> closes them. Its only signal is the shell PID embedded in the
           control path, so it can miss an orphan but never closes a live tunnel.</p>
       </div>
@@ -1285,8 +1782,10 @@ alias myserver="clip_et user@host"
         <h3>Testing <code>et</code> needs a real pty</h3>
         <p>Without a console fd, <code>et</code> aborts at <code>TerminalClient.cpp:244</code>, so a
           tty-less harness fails for reasons unrelated to what you are testing. Drive it with
-          <code>expect</code>. For timings, <code>CLIP_ET_DEBUG=1 clip_et host</code> prints each
-          stage. Measure before you guess.</p>
+          <code>expect</code>. When you script Claude Code itself, match single words: its UI draws the
+          spaces between words as cursor movements, so <code>Enter to confirm</code> never matches. For
+          timings, <code>CLIP_ET_DEBUG=1 clip_et host</code> prints each stage. Measure before you
+          guess.</p>
       </div>
     </div>
   </section>
@@ -1364,6 +1863,9 @@ export LC_ALL=en_US.UTF-8</code></pre>
       <p>While the tunnel is up, anyone with shell access on that server can pull whatever image is on
         your clipboard. That is fine for a machine you own and bad for a shared one. The token limits
         casual access, not a determined user who can read the shim.</p>
+      <p>On a macOS server, <code>clip-paste-pty</code> sees every keystroke you send to
+        <code>claude</code>, as any pty relay does. It acts only on Ctrl+V and logs only paste
+        attempts, never input. Read it before you wrap anything in it.</p>
     </div>
     <div class="note">
       <span class="tag">If a future release changes this</span>
@@ -1381,6 +1883,8 @@ export LC_ALL=en_US.UTF-8</code></pre>
       Terminal and OpenSSH. A PNG round-tripped byte-identical across both transports. In daily use
       since with <code>et</code> 6.2.x clients against <code>etserver</code> 7.0.0, with several
       sessions open at once.</p>
+    <p>The macOS server path was tested with Claude Code 2.1.335 on macOS 26.6, reached over ET through
+      reverse tunnels: Ctrl+V in a real <code>claude</code> session produced <code>[Image #1]</code>.</p>
     <p>Scripts and source: <a href="https://github.com/Neymik/claude-code-remote-clipboard">github.com/Neymik/claude-code-remote-clipboard</a></p>
   </footer>
 

@@ -2,16 +2,20 @@
 #
 #   clip_et <host> [et args...]   connect with the clipboard tunnelled alongside
 #   clip_reap [-f]                report (and with -f, close) orphaned tunnels
+#   et [et args...] <host>        clip_et, for hosts listed in CLIP_ET_HOSTS
 #
 # Serves the local clipboard on 127.0.0.1:$CLIP_IMAGE_PORT and reverse-tunnels it,
-# so Ctrl+V pastes screenshots on the remote. Lives only as long as the connection.
+# so Ctrl+V pastes screenshots on the remote. The tunnel lives as long as the
+# session: rebuilt when the network drops it, closed when the session ends.
 
 # Report tunnel masters whose session is gone -- and, only with -f, close them.
 #
-# `ssh -fN` detaches to init, so nothing reaps it: clip_et's own teardown runs
-# only when `et` returns. Close the terminal window, quit the terminal app or
-# kill the shell, and that master keeps its remote port for the life of the
-# host. The range is finite, so leaks do eventually block connecting.
+# `ssh -fN` detaches to init, so nothing but clip_et reaps it. Its teardown runs
+# when `et` returns, and its tunnel loop closes the master within ~15 s of the
+# shell that ran clip_et going away (closed window, quit terminal app). What can
+# still be left behind is a master whose loop died too -- kill -9 of the whole
+# process group, a crash -- and that one keeps its remote port for the life of
+# the host. The range is finite, so leaks do eventually block connecting.
 #
 # Deliberately NOT called automatically, and it never acts without -f:
 #   * an earlier auto-running version also reaped on "control socket missing",
@@ -118,39 +122,63 @@ clip_et() {
     # contended the tunnel setup turns out to be. The tunnel attaches a moment
     # into the session; a paste in the first seconds may need one retry, and the
     # shim already refuses rather than guesses when no tunnel is attributable.
+    #
+    # The claim also KEEPS the tunnel for the life of the session. ET roams across
+    # sleep and network changes; a plain ssh master does not: it dies (ServerAlive,
+    # ~45 s) and paste would stay dead until a fresh connect. So the loop re-opens
+    # the master and re-claims a port whenever it is gone. $$ is the shell running
+    # clip_et (zsh keeps it in subshells); once that is gone the session is over,
+    # so the loop closes the master and ends -- it is disowned, and would otherwise
+    # hold a remote port forever after a closed window.
     ctl="${TMPDIR:-/tmp}/clip-et-$$-${RANDOM}.ctl"
     local claimer=
     {
-        if $SSH -o ControlMaster=yes -o ControlPath="$ctl" \
-                -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-                -o ConnectTimeout=10 -o BatchMode=yes \
-                -fN "$host" 2>/dev/null && [[ -S $ctl ]]
-        then
-            _clip_lap "master up"
-            local p
-            for p in {${port_min}..${port_max}}; do
-                if $SSH -O forward -R "${p}:127.0.0.1:${local_port}" \
-                        -o ControlPath="$ctl" "$host" 2>/dev/null
+        local p first=1
+        while kill -0 $$ 2>/dev/null; do
+            if ! { [[ -S $ctl ]] && $SSH -O check -o ControlPath="$ctl" "$host" 2>/dev/null; }
+            then
+                rm -f "$ctl"
+                remote_port=
+                if $SSH -o ControlMaster=yes -o ControlPath="$ctl" \
+                        -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+                        -o ConnectTimeout=10 -o BatchMode=yes \
+                        -fN "$host" 2>/dev/null && [[ -S $ctl ]]
                 then
-                    remote_port=$p
-                    break
+                    (( first )) && _clip_lap "master up"
+                    for p in {${port_min}..${port_max}}; do
+                        if $SSH -O forward -R "${p}:127.0.0.1:${local_port}" \
+                                -o ControlPath="$ctl" "$host" 2>/dev/null
+                        then
+                            remote_port=$p
+                            break
+                        fi
+                    done
+                    (( first )) && _clip_lap "port ${remote_port:-none} claimed"
+                    # An idle master with no forward is just a leak, and a full
+                    # range will not free up in seconds: back off.
+                    if [[ -z $remote_port ]]; then
+                        $SSH -O exit -o ControlPath="$ctl" "$host" 2>/dev/null
+                        sleep 300
+                    fi
                 fi
-            done
-            _clip_lap "port ${remote_port:-none} claimed"
-            # An idle master with no forward is just a leak
-            [[ -n $remote_port ]] || $SSH -O exit -o ControlPath="$ctl" "$host" 2>/dev/null
-        fi
+                first=0
+            fi
+            sleep 15
+        done
+        [[ -S $ctl ]] && $SSH -O exit -o ControlPath="$ctl" "$host" 2>/dev/null
+        rm -f "$ctl"
     } &!
     claimer=$!   # &! disowns, so zsh never prints a job-control line over the session
 
     # Deliberately no -r: etserver never listen()s on our behalf, so the abort
-    # above is unreachable rather than merely less likely.
+    # above is unreachable rather than merely less likely. `command`: et() below
+    # routes listed hosts back into clip_et.
     _clip_lap "handing off to et"
-    et "$@" "$host"
+    command et "$@" "$host"
     local rc=$?
 
-    # Stop a claim still in flight, so a slow or wedged one cannot outlive the
-    # session it was for. Killing the subshell does not reap an ssh -fN that has
+    # Stop the claim loop, so a slow or wedged one cannot outlive the session it
+    # was for. Killing the subshell does not reap an ssh -fN that has
     # already detached, so give its socket a moment to appear — otherwise a master
     # born just after teardown holds its port for good, and leaked ports are what
     # made this slow in the first place. This runs after et has exited, so the
@@ -188,6 +216,20 @@ clip_et() {
         kill "$pid" 2>/dev/null
     fi
     return $rc
+}
+
+# A plain `et <host>` for a host listed here goes through clip_et too, so the
+# tunnel does not depend on remembering to type clip_et. The host must be the
+# last argument; everything before it passes through to et. Set the list before
+# or after sourcing this file:
+#   CLIP_ET_HOSTS=(user@host office-mac)
+typeset -ga CLIP_ET_HOSTS
+et() {
+    if (( $# )) && (( ${CLIP_ET_HOSTS[(Ie)${@[-1]}]} )); then
+        clip_et "${@[-1]}" "${@[1,-2]}"
+    else
+        command et "$@"
+    fi
 }
 
 alias myserver="clip_et user@host"

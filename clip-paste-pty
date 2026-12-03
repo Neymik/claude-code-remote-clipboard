@@ -1,0 +1,397 @@
+#!/usr/bin/python3
+"""Ctrl+V image paste for Claude Code on a macOS host reached over SSH / ET.
+
+On a Linux host a fake `xclip` is enough, because Claude Code shells out to it.
+On macOS it reads NSPasteboard in-process and never runs a command, and an
+SSH-only account has no pasteboard server at all -- so there is nothing to shim
+and nothing to fill. This sits between the terminal and claude instead. Every
+byte is relayed untouched; when Ctrl+V goes by, it pulls the PNG from the
+connecting Mac's clip-image-server through that session's reverse tunnel, saves
+it, and hands claude the file path as a bracketed paste, which claude turns
+into an image attachment. No image, no tunnel, any error: the keystroke is
+passed through unchanged, so the worst case is claude's own "no image" message.
+
+Nothing leaves the Mac until Ctrl+V is actually pressed.
+
+usage: clip-paste-pty <command> [args...]
+"""
+
+import errno
+import fcntl
+import hashlib
+import http.client
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+
+# Must match the range clip_et claims from on the client.
+PORT_MIN, PORT_MAX = 8377, 8420
+TOKEN_PATH = os.path.expanduser("~/.config/clip-image/token")
+LOG_PATH = os.path.expanduser("~/Library/Logs/clip-paste-pty.log")
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+# Ctrl+V as a terminal may encode it, plus the bracketed-paste markers so that
+# a ^V byte inside pasted text is never mistaken for the key.
+KEYS = re.compile(
+    rb"(?P<ps>\x1b\[200~)|(?P<pe>\x1b\[201~)"
+    rb"|(?P<raw>\x16)"
+    rb"|\x1b\[27;(?P<mok>\d+);118~"                       # modifyOtherKeys
+    rb"|\x1b\[(?P<key>\d+)(?::(?P<shift>\d*))?(?::(?P<base>\d*))?"
+    rb";(?P<mods>\d+)(?::(?P<ev>\d+))?(?:;[\d:]*)?u"      # kitty keyboard
+)
+
+
+def log(msg):
+    try:
+        with open(LOG_PATH, "a") as fh:
+            fh.write("%s [%d] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
+                                       os.getpid(), msg))
+    except OSError:
+        pass
+
+
+def is_ctrl_v(m):
+    if m.group("raw"):
+        return True
+    if m.group("mok"):
+        return int(m.group("mok")) == 5
+    if m.group("key"):
+        # base-layout key covers a non-Latin layout, where the key itself
+        # reports as another letter
+        if b"118" not in (m.group("key"), m.group("base")):
+            return False
+        if (int(m.group("mods")) - 1) & 0x3f != 4:        # Ctrl alone; ignore locks
+            return False
+        return m.group("ev") in (None, b"1")              # press, not repeat/release
+    return False
+
+
+def lsof(*args):
+    try:
+        r = subprocess.run(("/usr/sbin/lsof", "-nP") + args, capture_output=True,
+                           timeout=5)
+    except Exception:
+        return ""
+    return r.stdout.decode("ascii", "replace")
+
+
+def listeners():
+    """{port: pid} for loopback listeners in the tunnel range."""
+    found, pid = {}, None
+    for line in lsof("-iTCP", "-sTCP:LISTEN", "-Fpn").splitlines():
+        if line[:1] == "p":
+            pid = int(line[1:])
+        elif line[:1] == "n":
+            host, _, port = line[1:].rpartition(":")
+            if (port.isdigit() and PORT_MIN <= int(port) <= PORT_MAX
+                    and host in ("127.0.0.1", "[::1]")):
+                found.setdefault(int(port), pid)
+    return found
+
+
+def peers(pid):
+    """Remote addresses of the TCP connections a process holds."""
+    addrs = set()
+    for line in lsof("-a", "-p", str(pid), "-iTCP", "-sTCP:ESTABLISHED",
+                     "-Fn").splitlines():
+        if line[:1] == "n" and "->" in line:
+            addrs.add(line.split("->", 1)[1].rpartition(":")[0].strip("[]"))
+    return addrs
+
+
+def http_get(port, route, token, timeout):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", route, headers={"X-Clip-Token": token})
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def is_bridge(port, token):
+    try:
+        status, body = http_get(port, "/id", token, 3)
+    except (OSError, http.client.HTTPException):
+        return False
+    return status == 200 and body.startswith(b"clip-image-server")
+
+
+def resolve_port(token):
+    """The tunnel that leads back to the machine this session came from.
+
+    Several machines can be tunnelled to one host, and taking the first port
+    that answers would paste someone else's clipboard. So a port is attributed
+    by who holds it: the listener's sshd serves exactly one client address, and
+    that address has to be ours. When that cannot be shown, the paste goes
+    ahead only if a single clipboard is reachable at all; otherwise it is
+    refused rather than guessed.
+    """
+    mine = (os.environ.get("SSH_CONNECTION") or "").split(" ")[0]
+    owners = {}
+    for port, pid in sorted(listeners().items()):
+        owners[port] = peers(pid) if pid else set()
+    if mine:
+        for port, who in owners.items():
+            if who == {mine} and is_bridge(port, token):
+                return port
+    live = [p for p in owners if is_bridge(p, token)]
+    if not live:
+        return None
+    holders = set(frozenset(owners[p]) for p in live)
+    if len(live) == 1 or (len(holders) == 1 and len(next(iter(holders))) == 1):
+        return live[0]
+    log("refused: %d tunnels reachable, none attributable to %r" % (len(live), mine))
+    return None
+
+
+def save_png(png):
+    d = os.path.join(tempfile.gettempdir(), "clip-paste")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    path = os.path.join(d, "clip-%s.png" % hashlib.sha1(png).hexdigest()[:12])
+    if not os.path.exists(path):
+        tmp = "%s.%d" % (path, os.getpid())
+        with open(tmp, "wb") as fh:
+            fh.write(png)
+        os.rename(tmp, path)
+    return path
+
+
+def grab():
+    """Fetch the client's clipboard image; return its local path or None."""
+    t0 = time.time()
+    try:
+        with open(TOKEN_PATH) as fh:
+            token = fh.read().strip()
+    except OSError:
+        log("no token at %s" % TOKEN_PATH)
+        return None
+    port = resolve_port(token)
+    if not port:
+        log("no tunnel")
+        return None
+    try:
+        status, body = http_get(port, "/png", token, 20)
+    except (OSError, http.client.HTTPException) as e:
+        log("port %d: %s" % (port, e))
+        return None
+    if status != 200 or not body.startswith(PNG_MAGIC):
+        log("port %d: no image (%d)" % (port, status))
+        return None
+    path = save_png(body)
+    log("port %d: %d bytes -> %s (%.2fs)" % (port, len(body), path, time.time() - t0))
+    return path
+
+
+def copy_winsize(src, dst):
+    try:
+        fcntl.ioctl(dst, termios.TIOCSWINSZ,
+                    fcntl.ioctl(src, termios.TIOCGWINSZ, b"\0" * 8))
+    except OSError:
+        pass
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+class Relay:
+    def __init__(self, argv):
+        self.argv = argv
+        self.in_paste = False
+        self.bracketed = False
+        self.tail = b""
+
+    def watch_output(self, data):
+        # Inject only while the child has bracketed paste on; otherwise the
+        # markers would land on screen as text.
+        buf = self.tail + data
+        on, off = buf.rfind(b"\x1b[?2004h"), buf.rfind(b"\x1b[?2004l")
+        if on != off:
+            self.bracketed = on > off
+        self.tail = buf[-7:]
+
+    def filter_input(self, data):
+        out, pos = bytearray(), 0
+        for m in KEYS.finditer(data):
+            if m.group("ps"):
+                self.in_paste = True
+            elif m.group("pe"):
+                self.in_paste = False
+            elif self.bracketed and not self.in_paste and is_ctrl_v(m):
+                path = grab()
+                if path:
+                    out += data[pos:m.start()]
+                    out += b"\x1b[200~" + path.encode() + b"\x1b[201~"
+                    pos = m.end()
+        out += data[pos:]
+        return bytes(out)
+
+    def run(self):
+        master, slave = os.openpty()
+        saved = termios.tcgetattr(0)
+        termios.tcsetattr(slave, termios.TCSANOW, saved)
+        copy_winsize(0, master)
+
+        # Signals become bytes on a pipe so select() wakes for them. Installed
+        # before the fork, or a child that dies at once is never noticed.
+        wake_r, wake_w = os.pipe()
+        for fd in (wake_r, wake_w, master):
+            fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+        signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+        forwarded = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGQUIT)
+        for sig in forwarded + (signal.SIGWINCH, signal.SIGCHLD, signal.SIGCONT):
+            signal.signal(sig, lambda *a: None)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                signal.set_wakeup_fd(-1)
+                os.setsid()
+                fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+                for fd in (0, 1, 2):
+                    os.dup2(slave, fd)
+                os.closerange(3, 256)
+                for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+                    signal.signal(sig, signal.SIG_DFL)
+                os.environ["CLIP_PASTE_PTY"] = "1"
+                os.execvp(self.argv[0], self.argv)
+            except Exception as e:
+                os.write(2, ("clip-paste-pty: %s: %s\n" % (self.argv[0], e)).encode())
+            os._exit(127)
+        os.close(slave)
+
+        status = None
+        to_child = bytearray()
+        stdin_open = master_open = True
+
+        def hangup():
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except OSError:
+                pass
+
+        try:
+            tty.setraw(0)
+            while status is None:
+                rl = [wake_r]
+                if master_open:
+                    rl.append(master)
+                if stdin_open and len(to_child) < (1 << 20):
+                    rl.append(0)
+                r, w, _ = select.select(rl, [master] if to_child else [], [])
+
+                if wake_r in r:
+                    try:
+                        sigs = set(os.read(wake_r, 256))
+                    except BlockingIOError:
+                        sigs = set()
+                    for sig in forwarded:
+                        if sig in sigs:
+                            try:
+                                os.kill(pid, sig)
+                            except OSError:
+                                pass
+                    if signal.SIGWINCH in sigs or signal.SIGCONT in sigs:
+                        copy_winsize(0, master)
+                    if signal.SIGCHLD in sigs:
+                        done, st = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
+                        if done and os.WIFSTOPPED(st):
+                            # The child suspended itself (Ctrl+Z). It is in its
+                            # own session, so the shell cannot see that: stop
+                            # too, and wake it again when we are resumed.
+                            termios.tcsetattr(0, termios.TCSADRAIN, saved)
+                            os.kill(os.getpid(), signal.SIGSTOP)
+                            saved = termios.tcgetattr(0)
+                            tty.setraw(0)
+                            copy_winsize(0, master)
+                            os.killpg(pid, signal.SIGCONT)
+                        elif done:
+                            status = st
+
+                if master in w and to_child:
+                    try:
+                        del to_child[:os.write(master, to_child[:65536])]
+                    except BlockingIOError:
+                        pass
+                    except OSError:
+                        to_child.clear()
+
+                if master in r:
+                    try:
+                        data = os.read(master, 65536)
+                    except BlockingIOError:
+                        data = None
+                    except OSError:
+                        data = b""
+                    if data:
+                        self.watch_output(data)
+                        try:
+                            write_all(1, data)
+                        except OSError:
+                            hangup()        # our terminal is gone
+                    elif data is not None:
+                        # Every slave fd is closed. SIGCHLD has normally told
+                        # us already; do not spin on the EOF if it has not.
+                        master_open = False
+                        done, st = os.waitpid(pid, os.WNOHANG)
+                        if done:
+                            status = st
+
+                if 0 in r:
+                    try:
+                        data = os.read(0, 65536)
+                    except OSError:
+                        data = b""
+                    if data:
+                        to_child += self.filter_input(data)
+                    else:
+                        # Our terminal is gone; pass the hangup on.
+                        stdin_open = False
+                        hangup()
+
+            # The child has exited. Flush what it left in the pty, without
+            # waiting on grandchildren that may still hold the slave open.
+            while master_open and select.select([master], [], [], 0.05)[0]:
+                try:
+                    data = os.read(master, 65536)
+                    if not data:
+                        break
+                    write_all(1, data)
+                except OSError:
+                    break
+        finally:
+            signal.set_wakeup_fd(-1)
+            try:
+                termios.tcsetattr(0, termios.TCSADRAIN, saved)
+            except termios.error:
+                pass
+
+        if os.WIFSIGNALED(status):
+            return 128 + os.WTERMSIG(status)
+        return os.WEXITSTATUS(status)
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        sys.stderr.write(__doc__)
+        return 2
+    # Anything that is not an interactive terminal session runs untouched.
+    if (not (os.isatty(0) and os.isatty(1))
+            or os.environ.get("CLIP_PASTE_PTY") or os.environ.get("CLIP_PASTE_OFF")):
+        os.execvp(argv[0], argv)
+    return Relay(argv).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
